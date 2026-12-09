@@ -219,7 +219,7 @@ async def reserve_room(interaction: discord.Interaction):
 @app_commands.describe(날짜="특정 날짜만 조회 (YYYY-MM-DD)", 페이지="조회할 페이지")
 async def show_status(interaction: discord.Interaction, 날짜: str | None = None,
                       페이지: app_commands.Range[int, 1] = 1):
-    await show_status_modal(interaction, 날짜, 페이지)
+    await show_status_card(interaction, 날짜, 페이지)
 
 
 def can_cancel(interaction, reservation):
@@ -230,75 +230,111 @@ def can_cancel(interaction, reservation):
     )
 
 
-class RoomStatusModal(ui.Modal, title="회의실 예약 현황"):
-    def __init__(self, interaction, day, entries, page, page_count):
+class RoomCancellationModal(ui.Modal, title="회의실 예약 취소"):
+    def __init__(self, day, page, entries):
         super().__init__()
         self.day = day
-        heading = day or "예정 예약 및 최근 30일"
-        lines = [f"**{heading} · {page}/{page_count} 페이지**"]
-        for r in entries:
-            lines.append(
-                f"{r['date']} {r['start']}~{r['end']} | {r['room'][:40]} | "
-                f"{r['user_name'][:30]} | {r['purpose'][:100]}"
-            )
-        lines = [lines[0]] + [discord.utils.escape_markdown(line) for line in lines[1:]]
-        if not entries:
-            lines.append("등록된 예약이 없습니다.")
-        self.add_item(ui.TextDisplay("\n".join(lines)))
-        self.cancellable = [r for r in entries if can_cancel(interaction, r)]
-        options = [
-            discord.SelectOption(label=f"{label} 페이지 ({target}/{page_count})", value=f"page:{target}")
-            for label, target in (("이전", page - 1), ("다음", page + 1))
-            if 1 <= target <= page_count
-        ]
-        options.extend(
-            discord.SelectOption(
-                label=f"취소 · {r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
-                value=f"cancel:{index}",
-            )
-            for index, r in enumerate(self.cancellable)
+        self.page = page
+        self.entries = entries
+        self.selection = ui.Select(
+            placeholder="취소할 예약 선택",
+            options=[
+                discord.SelectOption(
+                    label=f"{r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
+                    value=str(index),
+                )
+                for index, r in enumerate(entries)
+            ],
         )
-        self.selection = None
-        if options:
-            self.selection = ui.Select(
-                placeholder="페이지 이동 또는 예약 취소",
-                options=options,
-            )
-            self.add_item(ui.Label(
-                text="실행할 작업을 선택한 뒤 전송하세요",
-                component=self.selection,
-            ))
+        self.add_item(ui.Label(
+            text="선택 후 전송하면 예약이 취소됩니다",
+            component=self.selection,
+        ))
 
     async def on_submit(self, interaction):
-        if self.selection is None:
-            await interaction.response.defer()
-            return
-        action, index = self.selection.values[0].split(":")
-        if action == "page":
-            page = int(index)
-            view = ui.View(timeout=180)
-            button = ui.Button(label=f"{page}페이지 열기", style=discord.ButtonStyle.primary)
-
-            async def open_page(button_interaction):
-                await show_status_modal(button_interaction, self.day, page)
-
-            button.callback = open_page
-            view.add_item(button)
-            await interaction.response.send_message(
-                "버튼을 누르면 예약 현황이 열립니다.", view=view, ephemeral=True
-            )
-            return
-        target = self.cancellable[int(index)]
+        target = self.entries[int(self.selection.values[0])]
         if not any(r is target for r in reservations) or not can_cancel(interaction, target):
             await interaction.response.send_message("취소할 수 없는 예약입니다.", ephemeral=True)
             return
         remaining = [r for r in reservations if r is not target]
         save_reservations(remaining)
         reservations[:] = remaining
-        await interaction.response.send_message("회의실 예약을 취소했습니다.", ephemeral=True)
+        await update_status_card(interaction, self.day, self.page)
+        await interaction.followup.send("회의실 예약을 취소했습니다.", ephemeral=True)
 
 
-async def show_status_modal(interaction, day=None, page=1):
+class RoomStatusView(ui.View):
+    def __init__(self, interaction, day, page, page_count, entries):
+        super().__init__(timeout=900)
+        self.day = day
+        self.page = page
+        self.cancellable = [r for r in entries if can_cancel(interaction, r)]
+        self.previous_page.disabled = page == 1
+        self.next_page.disabled = page == page_count
+        self.cancel_reservation.disabled = not self.cancellable
+
+    @ui.button(label="◀ 이전")
+    async def previous_page(self, interaction, button):
+        await update_status_card(interaction, self.day, self.page - 1)
+
+    @ui.button(label="다음 ▶")
+    async def next_page(self, interaction, button):
+        await update_status_card(interaction, self.day, self.page + 1)
+
+    @ui.button(label="예약 취소", style=discord.ButtonStyle.danger)
+    async def cancel_reservation(self, interaction, button):
+        await interaction.response.send_modal(
+            RoomCancellationModal(self.day, self.page, self.cancellable)
+        )
+
+
+STATUS_PAGE_SIZE = 5
+
+
+def get_status_entries(guild_id, day):
+    cleanup_reservations()
+    today = today_string()
+    return sorted(
+        (r for r in reservations
+         if r.get("guild_id") == guild_id and (day is None or r["date"] == day)),
+        key=lambda r: (r["date"] < today, r["date"], r["start"], r["room"]),
+    )
+
+
+def status_page_count(entries):
+    return max(1, (len(entries) + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
+
+
+def build_status_card(interaction, day, entries, page):
+    page_count = status_page_count(entries)
+    offset = (page - 1) * STATUS_PAGE_SIZE
+    page_entries = entries[offset:offset + STATUS_PAGE_SIZE]
+    heading = day or "예정 예약 및 최근 30일"
+    embed = discord.Embed(
+        title="회의실 예약 현황", description=heading, color=discord.Color.blue()
+    )
+    for r in page_entries:
+        embed.add_field(
+            name=f"{r['date']} · {r['start']}~{r['end']}",
+            value=discord.utils.escape_markdown(
+                f"{r['room'][:40]} · {r['user_name'][:30]}\n{r['purpose'][:100]}"
+            ),
+            inline=False,
+        )
+    if not page_entries:
+        embed.description = f"{heading}\n등록된 예약이 없습니다."
+    embed.set_footer(text=f"{page}/{page_count} 페이지 · 총 {len(entries)}건")
+    return embed, RoomStatusView(interaction, day, page, page_count, page_entries)
+
+
+async def update_status_card(interaction, day, page):
+    entries = get_status_entries(interaction.guild_id, day)
+    page = max(1, min(page, status_page_count(entries)))
+    embed, view = build_status_card(interaction, day, entries, page)
+    await interaction.response.edit_message(embed=embed, view=view)
+
+
+async def show_status_card(interaction, day=None, page=1):
     if TEST_GUILD and interaction.guild_id != TEST_GUILD.id:
         await interaction.response.send_message("테스트 서버에서만 사용할 수 있습니다.", ephemeral=True)
         return
@@ -312,24 +348,13 @@ async def show_status_modal(interaction, day=None, page=1):
                 "최근 30일 또는 미래 날짜를 YYYY-MM-DD로 입력해 주세요.", ephemeral=True
             )
             return
-    cleanup_reservations()
-    today = today_string()
-    entries = sorted(
-        (r for r in reservations
-         if r.get("guild_id") == interaction.guild_id and (day is None or r["date"] == day)),
-        key=lambda r: (r["date"] < today, r["date"], r["start"], r["room"]),
-    )
-    page_size = 5
-    page_count = max(1, (len(entries) + page_size - 1) // page_size)
+    entries = get_status_entries(interaction.guild_id, day)
+    page_count = status_page_count(entries)
     if page > page_count:
         await interaction.response.send_message(f"조회 가능한 마지막 페이지는 {page_count}입니다.", ephemeral=True)
         return
-    offset = (page - 1) * page_size
-    await interaction.response.send_modal(
-        RoomStatusModal(
-            interaction, day, entries[offset:offset + page_size], page, page_count
-        )
-    )
+    embed, view = build_status_card(interaction, day, entries, page)
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 # 버튼 인터랙션 처리 (공개 취소 메시지 적용)
 @client.event
@@ -340,7 +365,7 @@ async def on_interaction(interaction: discord.Interaction):
         custom_id = interaction.data.get("custom_id", "")
 
         if custom_id == "status_btn":
-            await show_status_modal(interaction)
+            await show_status_card(interaction)
 
         elif custom_id.startswith("cancel_"):
             res_id = custom_id.replace("cancel_", "")
