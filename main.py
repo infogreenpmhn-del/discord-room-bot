@@ -1,7 +1,7 @@
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands, ui
@@ -35,11 +35,20 @@ client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 
 KST = ZoneInfo('Asia/Seoul')
-DATA_FILE = os.environ.get('DATA_FILE', 'reservations.json')
+TEST_GUILD_ID = os.environ.get('TEST_GUILD_ID')
+TEST_GUILD = discord.Object(id=int(TEST_GUILD_ID)) if TEST_GUILD_ID else None
+if TEST_GUILD:
+    DATA_FILE = os.environ.get('TEST_DATA_FILE', 'test-reservations.json')
+else:
+    DATA_FILE = os.environ.get('DATA_FILE', 'reservations.json')
 
 
 def today_string():
   return datetime.now(KST).strftime('%Y-%m-%d')
+
+
+def history_start():
+  return (datetime.now(KST).date() - timedelta(days=29)).isoformat()
 # (이 아래부터 기존의 load_reservations() 코드 그대로 유지)
 # --- 데이터 저장 및 로드 함수 ---
 def load_reservations():
@@ -49,7 +58,7 @@ def load_reservations():
         data = json.load(f)
         if not isinstance(data, list):
           return []
-        return [r for r in data if r.get('date', '') >= today_string()]
+        return [r for r in data if r.get('date', '') >= history_start()]
     except Exception:
       return []
   return []
@@ -68,7 +77,7 @@ def import_seed_reservations(data):
   marker_file = f'{DATA_FILE}.seeded'
 
   # 로컬 실행에서는 DATA_FILE 자체가 seed 파일이므로 별도 이관이 필요 없다.
-  if os.path.abspath(DATA_FILE) == os.path.abspath(seed_file) or os.path.exists(marker_file):
+  if TEST_GUILD or os.path.abspath(DATA_FILE) == os.path.abspath(seed_file) or os.path.exists(marker_file):
     return data
 
   try:
@@ -77,7 +86,7 @@ def import_seed_reservations(data):
 
     existing_ids = {r.get('id') for r in data}
     for seed in seeds:
-      if seed.get('date', '') >= today_string() and seed.get('id') not in existing_ids:
+      if seed.get('date', '') >= history_start() and seed.get('id') not in existing_ids:
         data.append(seed)
 
     with open(marker_file, 'w', encoding='utf-8') as f:
@@ -95,8 +104,8 @@ save_reservations(reservations)
 
 
 def cleanup_reservations():
-    today = today_string()
-    active = [r for r in reservations if r.get('date', '') >= today]
+    cutoff = history_start()
+    active = [r for r in reservations if r.get('date', '') >= cutoff]
     if len(active) != len(reservations):
         reservations[:] = active
         save_reservations(reservations)
@@ -190,49 +199,120 @@ class RoomReservationModal(ui.Modal, title='회의실 예약'):
 async def on_ready():
     print(f'✅ {client.user} (으)로 로그인되었습니다!')
     try:
-        synced = await tree.sync()
+        if TEST_GUILD:
+            tree.copy_global_to(guild=TEST_GUILD)
+        synced = await tree.sync(guild=TEST_GUILD)
         print(f"✅ {len(synced)}개의 슬래시 명령어가 동기화되었습니다.")
     except Exception as e:
         print(f"동기화 중 오류 발생: {e}")
 
 @tree.command(name="회의실예약", description="회의실 예약을 위한 입력 창을 엽니다.")
+@app_commands.guild_only()
 async def reserve_room(interaction: discord.Interaction):
+    if TEST_GUILD and interaction.guild_id != TEST_GUILD.id:
+        await interaction.response.send_message("테스트 서버에서만 사용할 수 있습니다.", ephemeral=True)
+        return
     await interaction.response.send_modal(RoomReservationModal())
 
 @tree.command(name="회의실현황", description="현재 서버의 회의실 예약 현황을 조회합니다.")
-async def show_status(interaction: discord.Interaction):
-    await send_status_embed(interaction)
+@app_commands.guild_only()
+@app_commands.describe(날짜="조회할 날짜 (YYYY-MM-DD)", 페이지="예약이 많은 날 조회할 페이지")
+async def show_status(interaction: discord.Interaction, 날짜: str | None = None,
+                      페이지: app_commands.Range[int, 1] = 1):
+    await show_status_modal(interaction, 날짜, 페이지)
 
-async def send_status_embed(interaction: discord.Interaction):
-    cleanup_reservations()
-    guild_id = interaction.guild_id
-    today = today_string()
-    server_res = [
-        r for r in reservations
-        if r.get("guild_id") == guild_id and r.get("date") == today
-    ]
 
-    if not server_res:
-        await interaction.response.send_message(f"📅 오늘({today}) 등록된 회의실 예약이 없습니다.", ephemeral=True)
+def can_cancel(interaction, reservation):
+    return (
+        reservation["guild_id"] == interaction.guild_id
+        and (reservation["user_id"] == interaction.user.id
+             or interaction.permissions.administrator)
+    )
+
+
+class RoomStatusModal(ui.Modal, title="회의실 예약 현황"):
+    def __init__(self, interaction, day, entries, page, page_count):
+        super().__init__()
+        lines = [f"**{day} · {page}/{page_count} 페이지**"]
+        for r in entries:
+            lines.append(
+                f"{r['start']}~{r['end']} | {r['room'][:40]} | "
+                f"{r['user_name'][:30]} | {r['purpose'][:100]}"
+            )
+        lines = [lines[0]] + [discord.utils.escape_markdown(line) for line in lines[1:]]
+        if not entries:
+            lines.append("등록된 예약이 없습니다.")
+        self.add_item(ui.TextDisplay("\n".join(lines)))
+        self.cancellable = [r for r in entries if can_cancel(interaction, r)]
+        if self.cancellable:
+            self.selection = ui.Select(
+                placeholder="취소할 예약 선택",
+                options=[
+                    discord.SelectOption(
+                        label=f"{r['start']}~{r['end']} {r['room']}"[:100],
+                        value=str(index),
+                    )
+                    for index, r in enumerate(self.cancellable)
+                ],
+            )
+            self.add_item(ui.Label(
+                text="선택 후 제출하면 예약이 취소됩니다",
+                component=self.selection,
+            ))
+
+    async def on_submit(self, interaction):
+        if not self.cancellable:
+            await interaction.response.defer()
+            return
+        target = self.cancellable[int(self.selection.values[0])]
+        if not any(r is target for r in reservations) or not can_cancel(interaction, target):
+            await interaction.response.send_message("취소할 수 없는 예약입니다.", ephemeral=True)
+            return
+        remaining = [r for r in reservations if r is not target]
+        save_reservations(remaining)
+        reservations[:] = remaining
+        await interaction.response.send_message("회의실 예약을 취소했습니다.", ephemeral=True)
+
+
+async def show_status_modal(interaction, day=None, page=1):
+    if TEST_GUILD and interaction.guild_id != TEST_GUILD.id:
+        await interaction.response.send_message("테스트 서버에서만 사용할 수 있습니다.", ephemeral=True)
         return
-
-    embed = discord.Embed(title=f"📅 오늘의 회의실 예약 현황 ({today})", color=discord.Color.blue())
-    for idx, r in enumerate(server_res, 1):
-        embed.add_field(
-            name=f"{idx}. {r['room']} ({r['date']})",
-            value=f"• **시간**: {r['start']}~{r['end']}\n• **예약자**: {r['user_name']}\n• **목적**: {r['purpose']}",
-            inline=False
+    day = day or today_string()
+    try:
+        valid_day = date.fromisoformat(day).isoformat() == day
+    except ValueError:
+        valid_day = False
+    if not valid_day or not history_start() <= day <= today_string():
+        await interaction.response.send_message(
+            "오늘을 포함한 최근 30일 중 날짜를 YYYY-MM-DD로 입력해 주세요.", ephemeral=True
         )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    cleanup_reservations()
+    entries = sorted(
+        (r for r in reservations if r.get("guild_id") == interaction.guild_id and r["date"] == day),
+        key=lambda r: (r["start"], r["room"]),
+    )
+    page_size = 5
+    page_count = max(1, (len(entries) + page_size - 1) // page_size)
+    if page > page_count:
+        await interaction.response.send_message(f"조회 가능한 마지막 페이지는 {page_count}입니다.", ephemeral=True)
+        return
+    offset = (page - 1) * page_size
+    await interaction.response.send_modal(
+        RoomStatusModal(interaction, day, entries[offset:offset + page_size], page, page_count)
+    )
 
 # 버튼 인터랙션 처리 (공개 취소 메시지 적용)
 @client.event
 async def on_interaction(interaction: discord.Interaction):
+    if TEST_GUILD and interaction.guild_id != TEST_GUILD.id:
+        return
     if interaction.type == discord.InteractionType.component:
         custom_id = interaction.data.get("custom_id", "")
 
         if custom_id == "status_btn":
-            await send_status_embed(interaction)
+            await show_status_modal(interaction)
 
         elif custom_id.startswith("cancel_"):
             res_id = custom_id.replace("cancel_", "")
