@@ -240,29 +240,47 @@ def can_cancel(interaction, reservation):
     )
 
 
+CANCEL_OPTIONS_PER_MENU = 25
+CANCEL_OPTIONS_PER_MODAL = 5 * CANCEL_OPTIONS_PER_MENU
+
+
 class RoomCancellationModal(ui.Modal, title="회의실 예약 취소"):
-    def __init__(self, day, page, entries):
+    def __init__(self, day, page, entries, start, total):
         super().__init__()
         self.day = day
         self.page = page
         self.entries = entries
-        self.selection = ui.Select(
-            placeholder="취소할 예약 선택",
-            options=[
-                discord.SelectOption(
-                    label=f"{r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
-                    value=str(index),
-                )
-                for index, r in enumerate(entries)
-            ],
-        )
-        self.add_item(ui.Label(
-            text="선택 후 전송하면 예약이 취소됩니다",
-            component=self.selection,
-        ))
+        self.menus = []
+        for offset in range(0, len(entries), CANCEL_OPTIONS_PER_MENU):
+            batch = entries[offset:offset + CANCEL_OPTIONS_PER_MENU]
+            menu = ui.Select(
+                placeholder="취소할 예약 선택",
+                min_values=0,
+                required=False,
+                options=[
+                    discord.SelectOption(
+                        label=f"{r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
+                        value=str(index),
+                    )
+                    for index, r in enumerate(batch, offset)
+                ],
+            )
+            first = start + offset + 1
+            last = first + len(batch) - 1
+            self.menus.append(menu)
+            self.add_item(ui.Label(
+                text=f"예약 {first}~{last} / {total}건 · 한 건만 선택",
+                component=menu,
+            ))
 
     async def on_submit(self, interaction):
-        target = self.entries[int(self.selection.values[0])]
+        selected = [value for menu in self.menus for value in menu.values]
+        if len(selected) != 1:
+            await interaction.response.send_message(
+                "취소할 예약을 한 건만 선택해 주세요.", ephemeral=True
+            )
+            return
+        target = self.entries[int(selected[0])]
         if not any(r is target for r in reservations) or not can_cancel(interaction, target):
             await interaction.response.send_message("취소할 수 없는 예약입니다.", ephemeral=True)
             return
@@ -278,10 +296,9 @@ class RoomStatusView(ui.View):
         super().__init__(timeout=900)
         self.day = day
         self.page = page
-        self.cancellable = [r for r in entries if can_cancel(interaction, r)]
         self.previous_page.disabled = page == 1
         self.next_page.disabled = page == page_count
-        self.cancel_reservation.disabled = not self.cancellable
+        self.cancel_reservation.disabled = not any(can_cancel(interaction, r) for r in entries)
 
     @ui.button(label="◀ 이전")
     async def previous_page(self, interaction, button):
@@ -293,8 +310,21 @@ class RoomStatusView(ui.View):
 
     @ui.button(label="예약 취소", style=discord.ButtonStyle.danger)
     async def cancel_reservation(self, interaction, button):
+        entries = get_status_entries(interaction.guild_id, self.day)
+        offset = (self.page - 1) * STATUS_PAGE_SIZE
+        cancellable = [r for r in entries if can_cancel(interaction, r)]
+        if not cancellable:
+            await interaction.response.send_message("취소할 수 있는 예약이 없습니다.", ephemeral=True)
+            return
+        preceding = sum(can_cancel(interaction, r) for r in entries[:offset])
+        # Keep every cancellable booking on the current status page in range.
+        step = CANCEL_OPTIONS_PER_MODAL - STATUS_PAGE_SIZE
+        start = min(preceding // step * step, max(0, len(cancellable) - CANCEL_OPTIONS_PER_MODAL))
         await interaction.response.send_modal(
-            RoomCancellationModal(self.day, self.page, self.cancellable)
+            RoomCancellationModal(
+                self.day, self.page, cancellable[start:start + CANCEL_OPTIONS_PER_MODAL],
+                start, len(cancellable)
+            )
         )
 
 
@@ -334,7 +364,7 @@ def build_status_card(interaction, day, entries, page):
     if not page_entries:
         embed.description = f"{heading}\n등록된 예약이 없습니다."
     embed.set_footer(text=f"{page}/{page_count} 페이지 · 총 {len(entries)}건")
-    return embed, RoomStatusView(interaction, day, page, page_count, page_entries)
+    return embed, RoomStatusView(interaction, day, page, page_count, entries)
 
 
 async def update_status_card(interaction, day, page):
