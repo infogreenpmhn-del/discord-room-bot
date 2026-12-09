@@ -131,7 +131,15 @@ def check_overlap(guild_id, room, date, start_str, end_str):
             existing_end = datetime.strptime(f"{r['date']} {r['end']}", "%Y-%m-%d %H:%M")
 
             if new_start < existing_end and new_end > existing_start:
-                return True, f"⚠️ **{room}**은(는) 해당 시간대({r['start']}~{r['end']})에 이미 예약이 존재합니다!"
+                room_name = discord.utils.escape_markdown(r["room"][:100])
+                booker = discord.utils.escape_markdown(r.get("user_name", "알 수 없음")[:100])
+                purpose = discord.utils.escape_markdown(r.get("purpose", "기록 없음")[:500])
+                return True, (
+                    f"⚠️ **{room_name}**에 시간이 겹치는 예약이 있습니다.\n"
+                    f"**일시**: {r['date']} {r['start']}~{r['end']}\n"
+                    f"**예약자**: {booker}\n"
+                    f"**사용 목적**: {purpose}"
+                )
 
     return False, ""
 
@@ -156,7 +164,9 @@ class RoomReservationModal(ui.Modal, title='회의실 예약'):
         )
 
         if is_overlapped:
-            await interaction.response.send_message(err_msg, ephemeral=True)
+            await interaction.response.send_message(
+                err_msg, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            )
             return
 
         # 2. 고유 예약 데이터 생성
