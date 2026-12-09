@@ -233,7 +233,9 @@ def can_cancel(interaction, reservation):
 class RoomStatusModal(ui.Modal, title="회의실 예약 현황"):
     def __init__(self, interaction, day, entries, page, page_count):
         super().__init__()
-        lines = [f"**{day} · {page}/{page_count} 페이지**"]
+        self.day = day
+        heading = day or "예정 예약 및 최근 30일"
+        lines = [f"**{heading} · {page}/{page_count} 페이지**"]
         for r in entries:
             lines.append(
                 f"{r['date']} {r['start']}~{r['end']} | {r['room'][:40]} | "
@@ -244,27 +246,49 @@ class RoomStatusModal(ui.Modal, title="회의실 예약 현황"):
             lines.append("등록된 예약이 없습니다.")
         self.add_item(ui.TextDisplay("\n".join(lines)))
         self.cancellable = [r for r in entries if can_cancel(interaction, r)]
-        if self.cancellable:
+        options = [
+            discord.SelectOption(label=f"{label} 페이지 ({target}/{page_count})", value=f"page:{target}")
+            for label, target in (("이전", page - 1), ("다음", page + 1))
+            if 1 <= target <= page_count
+        ]
+        options.extend(
+            discord.SelectOption(
+                label=f"취소 · {r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
+                value=f"cancel:{index}",
+            )
+            for index, r in enumerate(self.cancellable)
+        )
+        self.selection = None
+        if options:
             self.selection = ui.Select(
-                placeholder="취소할 예약 선택",
-                options=[
-                    discord.SelectOption(
-                        label=f"{r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
-                        value=str(index),
-                    )
-                    for index, r in enumerate(self.cancellable)
-                ],
+                placeholder="페이지 이동 또는 예약 취소",
+                options=options,
             )
             self.add_item(ui.Label(
-                text="선택 후 제출하면 예약이 취소됩니다",
+                text="실행할 작업을 선택한 뒤 전송하세요",
                 component=self.selection,
             ))
 
     async def on_submit(self, interaction):
-        if not self.cancellable:
+        if self.selection is None:
             await interaction.response.defer()
             return
-        target = self.cancellable[int(self.selection.values[0])]
+        action, index = self.selection.values[0].split(":")
+        if action == "page":
+            page = int(index)
+            view = ui.View(timeout=180)
+            button = ui.Button(label=f"{page}페이지 열기", style=discord.ButtonStyle.primary)
+
+            async def open_page(button_interaction):
+                await show_status_modal(button_interaction, self.day, page)
+
+            button.callback = open_page
+            view.add_item(button)
+            await interaction.response.send_message(
+                "버튼을 누르면 예약 현황이 열립니다.", view=view, ephemeral=True
+            )
+            return
+        target = self.cancellable[int(index)]
         if not any(r is target for r in reservations) or not can_cancel(interaction, target):
             await interaction.response.send_message("취소할 수 없는 예약입니다.", ephemeral=True)
             return
@@ -303,7 +327,7 @@ async def show_status_modal(interaction, day=None, page=1):
     offset = (page - 1) * page_size
     await interaction.response.send_modal(
         RoomStatusModal(
-            interaction, day or "예정 예약 및 최근 30일", entries[offset:offset + page_size], page, page_count
+            interaction, day, entries[offset:offset + page_size], page, page_count
         )
     )
 
