@@ -216,7 +216,7 @@ async def reserve_room(interaction: discord.Interaction):
 
 @tree.command(name="회의실현황", description="현재 서버의 회의실 예약 현황을 조회합니다.")
 @app_commands.guild_only()
-@app_commands.describe(날짜="조회할 날짜 (YYYY-MM-DD)", 페이지="예약이 많은 날 조회할 페이지")
+@app_commands.describe(날짜="특정 날짜만 조회 (YYYY-MM-DD)", 페이지="조회할 페이지")
 async def show_status(interaction: discord.Interaction, 날짜: str | None = None,
                       페이지: app_commands.Range[int, 1] = 1):
     await show_status_modal(interaction, 날짜, 페이지)
@@ -236,7 +236,7 @@ class RoomStatusModal(ui.Modal, title="회의실 예약 현황"):
         lines = [f"**{day} · {page}/{page_count} 페이지**"]
         for r in entries:
             lines.append(
-                f"{r['start']}~{r['end']} | {r['room'][:40]} | "
+                f"{r['date']} {r['start']}~{r['end']} | {r['room'][:40]} | "
                 f"{r['user_name'][:30]} | {r['purpose'][:100]}"
             )
         lines = [lines[0]] + [discord.utils.escape_markdown(line) for line in lines[1:]]
@@ -249,7 +249,7 @@ class RoomStatusModal(ui.Modal, title="회의실 예약 현황"):
                 placeholder="취소할 예약 선택",
                 options=[
                     discord.SelectOption(
-                        label=f"{r['start']}~{r['end']} {r['room']}"[:100],
+                        label=f"{r['date']} {r['start']}~{r['end']} {r['room']}"[:100],
                         value=str(index),
                     )
                     for index, r in enumerate(self.cancellable)
@@ -278,20 +278,22 @@ async def show_status_modal(interaction, day=None, page=1):
     if TEST_GUILD and interaction.guild_id != TEST_GUILD.id:
         await interaction.response.send_message("테스트 서버에서만 사용할 수 있습니다.", ephemeral=True)
         return
-    day = day or today_string()
-    try:
-        valid_day = date.fromisoformat(day).isoformat() == day
-    except ValueError:
-        valid_day = False
-    if not valid_day or not history_start() <= day <= today_string():
-        await interaction.response.send_message(
-            "오늘을 포함한 최근 30일 중 날짜를 YYYY-MM-DD로 입력해 주세요.", ephemeral=True
-        )
-        return
+    if day is not None:
+        try:
+            valid_day = date.fromisoformat(day).isoformat() == day
+        except ValueError:
+            valid_day = False
+        if not valid_day or day < history_start():
+            await interaction.response.send_message(
+                "최근 30일 또는 미래 날짜를 YYYY-MM-DD로 입력해 주세요.", ephemeral=True
+            )
+            return
     cleanup_reservations()
+    today = today_string()
     entries = sorted(
-        (r for r in reservations if r.get("guild_id") == interaction.guild_id and r["date"] == day),
-        key=lambda r: (r["start"], r["room"]),
+        (r for r in reservations
+         if r.get("guild_id") == interaction.guild_id and (day is None or r["date"] == day)),
+        key=lambda r: (r["date"] < today, r["date"], r["start"], r["room"]),
     )
     page_size = 5
     page_count = max(1, (len(entries) + page_size - 1) // page_size)
@@ -300,7 +302,9 @@ async def show_status_modal(interaction, day=None, page=1):
         return
     offset = (page - 1) * page_size
     await interaction.response.send_modal(
-        RoomStatusModal(interaction, day, entries[offset:offset + page_size], page, page_count)
+        RoomStatusModal(
+            interaction, day or "예정 예약 및 최근 30일", entries[offset:offset + page_size], page, page_count
+        )
     )
 
 # 버튼 인터랙션 처리 (공개 취소 메시지 적용)
