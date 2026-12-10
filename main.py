@@ -226,7 +226,7 @@ async def reserve_room(interaction: discord.Interaction):
 
 @tree.command(name="회의실현황", description="현재 서버의 회의실 예약 현황을 조회합니다.")
 @app_commands.guild_only()
-@app_commands.describe(날짜="특정 날짜만 조회 (YYYY-MM-DD)", 페이지="조회할 페이지")
+@app_commands.describe(날짜="오늘 또는 이후 날짜만 조회 (YYYY-MM-DD)", 페이지="조회할 페이지")
 async def show_status(interaction: discord.Interaction, 날짜: str | None = None,
                       페이지: app_commands.Range[int, 1] = 1):
     await show_status_card(interaction, 날짜, 페이지)
@@ -336,8 +336,9 @@ def get_status_entries(guild_id, day):
     today = today_string()
     return sorted(
         (r for r in reservations
-         if r.get("guild_id") == guild_id and (day is None or r["date"] == day)),
-        key=lambda r: (r["date"] < today, r["date"], r["start"], r["room"]),
+         if r.get("guild_id") == guild_id and r["date"] >= today
+         and (day is None or r["date"] == day)),
+        key=lambda r: (r["date"], r["start"], r["room"]),
     )
 
 
@@ -349,7 +350,7 @@ def build_status_card(interaction, day, entries, page):
     page_count = status_page_count(entries)
     offset = (page - 1) * STATUS_PAGE_SIZE
     page_entries = entries[offset:offset + STATUS_PAGE_SIZE]
-    heading = day or "예정 예약 및 최근 30일"
+    heading = day or "오늘 및 예정 예약"
     embed = discord.Embed(
         title="회의실 예약 현황", description=heading, color=discord.Color.blue()
     )
@@ -383,9 +384,9 @@ async def show_status_card(interaction, day=None, page=1):
             valid_day = date.fromisoformat(day).isoformat() == day
         except ValueError:
             valid_day = False
-        if not valid_day or day < history_start():
+        if not valid_day or day < today_string():
             await interaction.response.send_message(
-                "최근 30일 또는 미래 날짜를 YYYY-MM-DD로 입력해 주세요.", ephemeral=True
+                "오늘 또는 이후 날짜를 YYYY-MM-DD로 입력해 주세요.", ephemeral=True
             )
             return
     entries = get_status_entries(interaction.guild_id, day)
