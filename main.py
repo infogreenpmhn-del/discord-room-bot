@@ -1,6 +1,8 @@
 import json
 import os
 import threading
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import discord
@@ -68,8 +70,15 @@ def save_reservations(data):
   data_dir = os.path.dirname(DATA_FILE)
   if data_dir:
     os.makedirs(data_dir, exist_ok=True)
-  with open(DATA_FILE, 'w', encoding='utf-8') as f:
-    json.dump(data, f, ensure_ascii=False, indent=4)
+  temp_path = None
+  try:
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=data_dir or '.', delete=False) as f:
+      temp_path = f.name
+      json.dump(data, f, ensure_ascii=False, indent=4)
+    os.replace(temp_path, DATA_FILE)
+  finally:
+    if temp_path and os.path.exists(temp_path):
+      os.unlink(temp_path)
 
 
 def import_seed_reservations(data):
@@ -111,7 +120,7 @@ def cleanup_reservations():
         save_reservations(reservations)
 
 # 시간 중복 체크 함수 (서버별 구분)
-def check_overlap(guild_id, room, date, start_str, end_str):
+def check_overlap(guild_id, room, date, start_str, end_str, exclude=None):
     cleanup_reservations()
     try:
         new_start = datetime.strptime(f"{date} {start_str}", "%Y-%m-%d %H:%M")
@@ -126,6 +135,8 @@ def check_overlap(guild_id, room, date, start_str, end_str):
         return True, "⚠️ 종료 시간은 시작 시간보다 이후여야 합니다."
 
     for r in reservations:
+        if r is exclude:
+            continue
         if r.get("guild_id") == guild_id and r["room"] == room and r["date"] == date:
             existing_start = datetime.strptime(f"{r['date']} {r['start']}", "%Y-%m-%d %H:%M")
             existing_end = datetime.strptime(f"{r['date']} {r['end']}", "%Y-%m-%d %H:%M")
@@ -144,23 +155,56 @@ def check_overlap(guild_id, room, date, start_str, end_str):
     return False, ""
 
 # --- 회의실 예약 모달 (입력 폼) ---
+def reservation_embed(reservation, title):
+    embed = discord.Embed(title=title, color=discord.Color.green())
+    embed.add_field(name="회의실", value=reservation["room"], inline=False)
+    embed.add_field(
+        name="일시",
+        value=f"{reservation['date']} {reservation['start']}~{reservation['end']}",
+        inline=False,
+    )
+    embed.add_field(name="예약자", value=f"<@{reservation['user_id']}>", inline=True)
+    embed.add_field(name="목적", value=reservation["purpose"], inline=True)
+    return embed
+
+
 class RoomReservationModal(ui.Modal, title='회의실 예약'):
     room = ui.TextInput(label='회의실', placeholder='예: 회의실 A', default='회의실 A', required=True)
     date = ui.TextInput(label='날짜', placeholder='YYYY-MM-DD', required=True)
     start_time = ui.TextInput(label='시작 시간', placeholder='HH:MM (예: 15:00)', default='15:00', required=True)
     end_time = ui.TextInput(label='종료 시간', placeholder='HH:MM (예: 16:00)', default='16:00', required=True)
-    purpose = ui.TextInput(label='사용 목적', placeholder='예: 주간 기획 회의', style=discord.TextStyle.paragraph, required=True)
+    purpose = ui.TextInput(label='사용 목적', placeholder='예: 주간 기획 회의', style=discord.TextStyle.paragraph, required=True, max_length=1024)
 
-    def __init__(self):
-        super().__init__()
-        self.date.default = today_string()
+    def __init__(self, original=None, message=None):
+        super().__init__(title='회의실 예약 변경' if original is not None else '회의실 예약')
+        self.original = original
+        self.message = message
+        if original is None:
+            self.date.default = today_string()
+        else:
+            self.room.default = original["room"]
+            self.date.default = original["date"]
+            self.start_time.default = original["start"]
+            self.end_time.default = original["end"]
+            self.purpose.default = original["purpose"]
 
     async def on_submit(self, interaction: discord.Interaction):
         guild_id = interaction.guild_id
+        original = self.original
+        if original is not None:
+            if not any(r is original for r in reservations):
+                await interaction.response.send_message(
+                    "예약이 이미 변경되었거나 취소되었습니다. 예약 현황을 다시 확인해 주세요.",
+                    ephemeral=True,
+                )
+                return
+            if not can_cancel(interaction, original):
+                await interaction.response.send_message("예약을 변경할 권한이 없습니다.", ephemeral=True)
+                return
 
-        # 1. 중복 검사
         is_overlapped, err_msg = check_overlap(
-            guild_id, self.room.value, self.date.value, self.start_time.value, self.end_time.value
+            guild_id, self.room.value, self.date.value, self.start_time.value, self.end_time.value,
+            exclude=original,
         )
 
         if is_overlapped:
@@ -169,28 +213,49 @@ class RoomReservationModal(ui.Modal, title='회의실 예약'):
             )
             return
 
-        # 2. 고유 예약 데이터 생성
-        res_id = f"{guild_id}_{self.room.value}_{self.date.value}_{self.start_time.value}"
-        res_data = {
-            "id": res_id,
-            "guild_id": guild_id,
+        fields = {
             "room": self.room.value,
             "date": self.date.value,
             "start": self.start_time.value,
             "end": self.end_time.value,
-            "user_id": interaction.user.id,
-            "user_name": interaction.user.display_name,
             "purpose": self.purpose.value
         }
-        reservations.append(res_data)
-        save_reservations(reservations)
+        if original is not None:
+            updated = {**original, **fields}
+            next_reservations = [updated if r is original else r for r in reservations]
+            try:
+                save_reservations(next_reservations)
+            except OSError as error:
+                print(f'예약 변경 저장 실패: {error}')
+                await interaction.response.send_message(
+                    "변경을 저장하지 못했습니다. 기존 예약은 유지됩니다.", ephemeral=True
+                )
+                return
+            reservations[:] = next_reservations
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                await self.message.edit(embed=reservation_embed(updated, "✅ 회의실 예약 변경 완료"))
+            except discord.HTTPException:
+                await interaction.followup.send(
+                    "예약은 변경됐지만 채팅 카드를 갱신하지 못했습니다. /회의실현황에서 확인해 주세요.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send("회의실 예약을 변경했습니다.", ephemeral=True)
+            return
 
-        # 3. 예약 카드 생성
-        embed = discord.Embed(title="✅ 회의실 예약 완료", color=discord.Color.green())
-        embed.add_field(name="회의실", value=self.room.value, inline=False)
-        embed.add_field(name="일시", value=f"{self.date.value} {self.start_time.value}~{self.end_time.value}", inline=False)
-        embed.add_field(name="예약자", value=interaction.user.mention, inline=True)
-        embed.add_field(name="목적", value=self.purpose.value, inline=True)
+        res_id = uuid4().hex
+        res_data = {
+            "id": res_id,
+            "guild_id": guild_id,
+            "user_id": interaction.user.id,
+            "user_name": interaction.user.display_name,
+            **fields,
+        }
+        next_reservations = [*reservations, res_data]
+        save_reservations(next_reservations)
+        reservations[:] = next_reservations
+        embed = reservation_embed(res_data, "✅ 회의실 예약 완료")
 
         # 4. 버튼 추가
         view = ui.View()
@@ -441,24 +506,18 @@ async def on_interaction(interaction: discord.Interaction):
             await interaction.response.send_message(embed=cancel_embed)
 
         elif custom_id.startswith("edit_"):
-            res_id = custom_id.replace("edit_", "")
+            res_id = custom_id.removeprefix("edit_")
             target = next((r for r in reservations if r["id"] == res_id), None)
 
             if not target:
                 await interaction.response.send_message("⚠️ 이미 취소되었거나 존재하지 않는 예약입니다.", ephemeral=True)
                 return
 
-            is_owner = (target["user_id"] == interaction.user.id)
-            is_admin = interaction.user.guild_permissions.administrator
-
-            if not (is_owner or is_admin):
+            if not can_cancel(interaction, target):
                 await interaction.response.send_message("❌ 본인의 예약만 변경할 수 있습니다!", ephemeral=True)
                 return
 
-            # 기존 예약 삭제 후 새 모달 오픈
-            reservations.remove(target)
-            save_reservations(reservations)
-            await interaction.response.send_modal(RoomReservationModal())
+            await interaction.response.send_modal(RoomReservationModal(target, interaction.message))
 import os
 
 # Render 서버에 등록할 DISCORD_TOKEN 환경변수를 우선 읽어오고, 없으면 기존 토큰 사용
